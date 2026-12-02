@@ -79,52 +79,64 @@ export default async function handler(request, response) {
   const errors = [];
 
   try {
-    // 3. 최근 7일 일별 평균가격에서 해당 날짜를 찾습니다.
-    let recent = [];
-    try {
-      recent = await callOpinet('avgRecentPrice.do', apiKey);
-    } catch (e) {
-      errors.push(e.message);
-    }
-
-    // DATE -> [{PRODCD, PRICE, ...}]
-    const byDate = {};
-    for (const o of recent) {
-      const d = normDate(o.DATE || o.TRADE_DT);
-      if (!d) continue;
-      (byDate[d] = byDate[d] || []).push({
-        PRODCD: o.PRODCD,
-        PRODNM: o.PRODNM,
-        PRICE: o.PRICE,
-        DATE: d,
-      });
-    }
-
-    let oil = byDate[date];
+    let oil = null;
     let priceDate = date;
+    let gotAnyData = false; // 오피넷이 한 건이라도 데이터를 돌려줬는지
 
-    // 4. 오늘 날짜(또는 최근 7일 데이터에 아직 없는 날짜)는 현재 전국 평균가격으로 조회합니다.
-    if (!oil && date === today) {
+    // 3. 오늘 날짜는 현재 전국 평균가격(avgAllPrice.do)으로 조회합니다. (호출 1회)
+    if (date === today) {
       try {
         const current = await callOpinet('avgAllPrice.do', apiKey);
-        oil = current.map((o) => ({
-          PRODCD: o.PRODCD,
-          PRODNM: o.PRODNM,
-          PRICE: o.PRICE,
-          DATE: normDate(o.TRADE_DT) || today,
-        }));
-        priceDate = (oil[0] && oil[0].DATE) || today;
+        if (current.length) {
+          gotAnyData = true;
+          oil = current.map((o) => ({
+            PRODCD: o.PRODCD,
+            PRODNM: o.PRODNM,
+            PRICE: o.PRICE,
+            DATE: normDate(o.TRADE_DT) || today,
+          }));
+          priceDate = oil[0].DATE;
+        }
+      } catch (e) {
+        errors.push(e.message);
+      }
+    }
+
+    // 4. 과거 날짜(또는 오늘 조회 실패 시)는 최근 7일 일별 평균가격에서 해당 날짜를 찾습니다.
+    const byDate = {};
+    if (!oil) {
+      try {
+        const recent = await callOpinet('avgRecentPrice.do', apiKey);
+        if (recent.length) gotAnyData = true;
+        for (const o of recent) {
+          const d = normDate(o.DATE || o.TRADE_DT);
+          if (!d) continue;
+          (byDate[d] = byDate[d] || []).push({
+            PRODCD: o.PRODCD,
+            PRODNM: o.PRODNM,
+            PRICE: o.PRICE,
+            DATE: d,
+          });
+        }
+        oil = byDate[date] || null;
       } catch (e) {
         errors.push(e.message);
       }
     }
 
     if (!oil || oil.length === 0) {
-      const available = Object.keys(byDate).sort();
-      if (errors.length && available.length === 0) {
+      if (errors.length && !gotAnyData) {
         throw new Error(errors.join(' | '));
       }
       response.setHeader('Cache-Control', 'no-store');
+      if (!gotAnyData) {
+        // 오피넷은 인증키가 틀리거나 만료되면 오류 대신 빈 목록({"RESULT":{"OIL":[]}})을 돌려줍니다.
+        return response.status(502).json({
+          error: '오피넷이 빈 데이터를 보냈습니다. 인증키(OPINET_API_KEY)가 유효하지 않거나 하루 호출 한도를 초과했을 수 있습니다. 관리자에게 문의해 주세요.',
+          requestedDate: date,
+        });
+      }
+      const available = Object.keys(byDate).sort();
       return response.status(404).json({
         error: '해당 날짜의 유가 정보가 없습니다. 오피넷 무료 API는 최근 7일간의 전국 평균가격만 제공합니다.',
         requestedDate: date,

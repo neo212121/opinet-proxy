@@ -108,7 +108,7 @@
                 <div class="grid grid-cols-1 md:grid-cols-3 gap-x-6 gap-y-4">
                     <div><label for="entry-date" class="block text-sm font-medium">일자</label><input type="date" id="entry-date" class="input-field mt-1"></div>
                     <div><label for="entry-fuel-type" class="block text-sm font-medium">유종</label><select id="entry-fuel-type" class="input-field mt-1"><option value="B027">휘발유</option><option value="D047">경유</option><option value="K015">LPG</option></select></div>
-                    <div><label for="entry-fuel-price" class="block text-sm font-medium">유가 (원/L)</label><input type="number" id="entry-fuel-price" value="0" class="input-field mt-1"></div>
+                    <div><label for="entry-fuel-price" class="block text-sm font-medium">유가 (원/L)</label><input type="number" id="entry-fuel-price" value="0" class="input-field mt-1"><p id="fuel-price-status" class="text-xs text-gray-500 mt-1"></p></div>
                     <div class="md:col-span-3"><label for="entry-purpose" class="block text-sm font-medium">운행 목적</label><input type="text" id="entry-purpose" placeholder="예: 본사 출장" class="input-field mt-1"></div>
                     <div class="md:col-span-1"><label for="entry-start" class="block text-sm font-medium">출발지</label><input type="text" id="entry-start" placeholder="주소 또는 지명 입력" class="input-field mt-1"></div>
                     <div class="md:col-span-1"><label for="entry-end" class="block text-sm font-medium">도착지</label><input type="text" id="entry-end" placeholder="주소 또는 지명 입력" class="input-field mt-1"></div>
@@ -182,11 +182,16 @@
     const entryDepreciationRateInput = document.getElementById('entry-depreciation-rate');
     const summaryDepreciationRateSpan = document.getElementById('summary-depreciation-rate');
 
+    function localToday() {
+        const d = new Date();
+        return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    }
+
 	document.addEventListener('DOMContentLoaded', () => {
         // [기존 유지] URL 데이터 로드 및 날짜 설정
         const isDataLoadedFromUrl = loadDataFromUrl(); 
 
-        const today = new Date().toISOString().split('T')[0];
+        const today = localToday();
         if (!creationDateInput.value) creationDateInput.value = today;
         if (!entryDateInput.value) entryDateInput.value = today;
         
@@ -255,7 +260,7 @@
                     document.getElementById('user-name').value = loadedData.userInfo.name || '';
                     document.getElementById('user-id').value = loadedData.userInfo.id || '';
                     vehicleNumberInput.value = loadedData.userInfo.vehicleNumber || '';
-                    creationDateInput.value = loadedData.userInfo.creationDate || new Date().toISOString().split('T')[0];
+                    creationDateInput.value = loadedData.userInfo.creationDate || localToday();
                 }
                 if (loadedData.settings) {
                     entryFuelEfficiencyInput.value = loadedData.settings.efficiency || '10';
@@ -286,38 +291,59 @@
         }
     }
 
+	let fuelPriceRequestSeq = 0;
 	async function fetchAndSetFuelPrice() {
         const dateInput = document.getElementById('entry-date');
         const fuelSelect = document.getElementById('entry-fuel-type');
         const priceInput = document.getElementById('entry-fuel-price');
-        
+        const statusEl = document.getElementById('fuel-price-status');
+        const setStatus = (msg, isError) => {
+            if (!statusEl) return;
+            statusEl.textContent = msg || '';
+            statusEl.className = 'text-xs mt-1 ' + (isError ? 'text-red-600' : 'text-gray-500');
+        };
+
         const dateVal = dateInput.value;
         if (!dateVal) return;
 
-        // 수정 모드일 때는 기존 가격을 유지하고 싶을 수 있으나, 
-        // "추가 시 해당 날짜 유가 로드" 요청에 따라 값을 가져옵니다.
-        // (단, 값을 덮어쓰기 전에 사용자에게 알림 표시)
+        // 날짜/유종을 빠르게 바꿀 때 늦게 도착한 이전 응답이 값을 덮어쓰지 않도록 합니다.
+        const seq = ++fuelPriceRequestSeq;
         priceInput.placeholder = "조회 중...";
+        setStatus('유가 조회 중...');
 
         try {
             // 날짜 포맷 변환 (2024-05-20 -> 20240520)
             const dateStr = dateVal.replace(/-/g, '');
             const url = `https://opinet-proxy.vercel.app/api/proxy?date=${dateStr}`;
-            
+
             const res = await fetch(url);
-            if(!res.ok) throw new Error('유가 정보를 불러오는데 실패했습니다.');
-            
-            const data = await res.json();
-            
-            if(data.RESULT && data.RESULT.OIL) {
-                const fuelCode = fuelSelect.value; 
-                const oil = data.RESULT.OIL.find(o => o.PRODCD === fuelCode);
-                if(oil) {
-                    priceInput.value = oil.PRICE; // 가격 자동 입력
+            const data = await res.json().catch(() => ({}));
+            if (seq !== fuelPriceRequestSeq) return;
+
+            const oil = (data.RESULT && Array.isArray(data.RESULT.OIL))
+                ? data.RESULT.OIL.find(o => o.PRODCD === fuelSelect.value)
+                : null;
+
+            if (res.ok && oil) {
+                priceInput.value = parseFloat(oil.PRICE); // 가격 자동 입력
+                setStatus(`오피넷 전국 평균 (${dateVal} 기준)`);
+            } else {
+                // 이전 날짜의 가격이 그대로 남아 잘못 저장되지 않도록 비웁니다.
+                priceInput.value = '';
+                let msg = data.error || '해당 날짜의 유가 정보를 가져오지 못했습니다.';
+                if (data.availableFrom && data.availableTo) {
+                    const fmt = d => `${d.slice(0,4)}-${d.slice(4,6)}-${d.slice(6,8)}`;
+                    msg += ` (조회 가능: ${fmt(data.availableFrom)} ~ ${fmt(data.availableTo)})`;
                 }
+                setStatus(msg + ' 유가를 직접 입력해 주세요.', true);
             }
         } catch(e) {
+            if (seq !== fuelPriceRequestSeq) return;
             console.error("유가 조회 에러:", e);
+            priceInput.value = '';
+            setStatus('유가 서버에 연결하지 못했습니다. 유가를 직접 입력해 주세요.', true);
+        } finally {
+            if (seq === fuelPriceRequestSeq) priceInput.placeholder = '';
         }
     }
 
@@ -567,7 +593,7 @@
         editingEntryId = null; // 수정 모드 종료
         
         // 날짜는 오늘로 설정
-        const today = new Date().toISOString().slice(0, 10);
+        const today = localToday();
         document.getElementById('entry-date').value = today;
         
         // 나머지 필드 비우기
@@ -635,7 +661,7 @@
             pdf.addImage(imgData, 'PNG', 0, 0, pdfWidth, pdfHeight);
             
             const creationDate = document.getElementById('creation-date').value;
-            pdf.save(`차량운행일지_${creationDate || new Date().toISOString().slice(0,10)}.pdf`);
+            pdf.save(`차량운행일지_${creationDate || localToday()}.pdf`);
 
         }).catch(err => {
             console.error("PDF 생성 오류:", err);
